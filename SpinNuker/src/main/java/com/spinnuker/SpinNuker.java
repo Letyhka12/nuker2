@@ -31,7 +31,7 @@ public class SpinNuker implements ClientModInitializer {
     /** true: не копать блоки ниже ног, чтобы не провалиться. */
     private static final boolean KEEP_FLOOR = true;
     /** Сколько мгновенных блоков (снег хорошей лопатой) ломать максимум за тик. */
-    private static final int MAX_PER_TICK = 3;
+    private static final int MAX_PER_TICK = 1; // больше сервер обычно не принимает и возвращает блоки
 
     public static float serverYaw;
     public static float serverPitch;
@@ -45,7 +45,7 @@ public class SpinNuker implements ClientModInitializer {
 
     private record Target(BlockPos pos, Direction side, float yaw, float pitch) {}
 
-    public static boolean isRotating() { return enabled; }
+    public static boolean isRotating() { return false; } // камера крутится по-настоящему, подмена не нужна
     public static boolean isBreaking() { return enabled && breaking; }
 
     @Override
@@ -63,7 +63,7 @@ public class SpinNuker implements ClientModInitializer {
                 if (client.player != null) {
                     serverYaw = client.player.getYaw();
                     serverPitch = client.player.getPitch();
-                    say(client, enabled ? "Нюкер v3 ВКЛ (по кругу)" : "Нюкер ВЫКЛ");
+                    say(client, enabled ? "Нюкер v4 ВКЛ (камера крутится)" : "Нюкер ВЫКЛ");
                 }
             }
             while (mode.wasPressed()) {
@@ -74,12 +74,14 @@ public class SpinNuker implements ClientModInitializer {
             tick(client);
         });
 
-        // поворот модели, чтобы было видно у себя по F5 (камера не двигается)
+        // в конце тика поворачиваем саму камеру; lastYaw даёт плавность между тиками
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (enabled && client.player != null && client.currentScreen == null) {
-                client.player.setHeadYaw(serverYaw);
-                client.player.setBodyYaw(serverYaw);
-            }
+            ClientPlayerEntity player = client.player;
+            if (!enabled || player == null || client.currentScreen != null) return;
+            player.lastYaw = player.getYaw();
+            player.lastPitch = player.getPitch();
+            player.setYaw(player.getYaw() + TURN_SPEED);
+            player.setPitch(player.getPitch() + MathHelper.clamp(serverPitch - player.getPitch(), -TURN_SPEED, TURN_SPEED));
         });
     }
 
@@ -108,8 +110,8 @@ public class SpinNuker implements ClientModInitializer {
         }
         cooldown.values().removeIf(until -> until < tick);
 
-        // Вращение: всегда в одну сторону и без остановок
-        serverYaw = MathHelper.wrapDegrees(serverYaw + TURN_SPEED);
+        // копаем там, куда сейчас смотрит камера
+        serverYaw = MathHelper.wrapDegrees(player.getYaw());
         float pitch = 25f * MathHelper.sin(tick * 0.35f);
 
         if (target != null) {
@@ -141,7 +143,8 @@ public class SpinNuker implements ClientModInitializer {
         ClientPlayerEntity player = client.player;
         int r = (int) Math.ceil(player.getBlockInteractionRange());
         BlockPos center = BlockPos.ofFloored(player.getEyePos());
-        int broken = 0;
+        Target fast = null;
+        float fastDiff = Float.MAX_VALUE;
         Target slow = null;
 
         for (BlockPos p : BlockPos.iterate(center.add(-r, -r, -r), center.add(r, r, r))) {
@@ -153,17 +156,22 @@ public class SpinNuker implements ClientModInitializer {
 
             BlockState state = client.world.getBlockState(t.pos());
             if (state.calcBlockBreakingDelta(player, client.world, t.pos()) >= 1f) {
-                client.interactionManager.attackBlock(t.pos(), t.side());
-                player.swingHand(Hand.MAIN_HAND);
-                cooldown.put(t.pos(), tick + 20);
-                pitch = t.pitch();
-                if (++broken >= MAX_PER_TICK) break;
+                float diff = MathHelper.wrapDegrees(t.yaw() - serverYaw);
+                if (diff < fastDiff) {
+                    fastDiff = diff;
+                    fast = t;
+                }
             } else if (slow == null) {
                 slow = t;
             }
         }
 
-        if (broken == 0 && slow != null) {
+        if (fast != null && MAX_PER_TICK > 0) {
+            client.interactionManager.attackBlock(fast.pos(), fast.side());
+            player.swingHand(Hand.MAIN_HAND);
+            cooldown.put(fast.pos(), tick + 20);
+            pitch = fast.pitch();
+        } else if (slow != null) {
             target = slow;
             breaking = true;
             client.interactionManager.updateBlockBreakingProgress(slow.pos(), slow.side());
