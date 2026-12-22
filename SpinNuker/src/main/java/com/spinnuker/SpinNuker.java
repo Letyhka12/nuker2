@@ -26,10 +26,12 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class SpinNuker implements ClientModInitializer {
-    /** Скорость поворота, градусов за тик (20 тиков = 1 секунда). */
-    private static final float TURN_SPEED = 60f;
+    /** Скорость вращения, градусов за тик: 26 = оборот примерно за 0,7 с. */
+    private static final float TURN_SPEED = 26f;
     /** true: не копать блоки ниже ног, чтобы не провалиться. */
     private static final boolean KEEP_FLOOR = true;
+    /** Сколько мгновенных блоков (снег хорошей лопатой) ломать максимум за тик. */
+    private static final int MAX_PER_TICK = 3;
 
     public static float serverYaw;
     public static float serverPitch;
@@ -38,7 +40,6 @@ public class SpinNuker implements ClientModInitializer {
     private static boolean snowOnly = false;
     private static Target target;
     private static boolean breaking;
-    private static int aimedTicks;
     private static long tick;
     private static final Map<BlockPos, Long> cooldown = new HashMap<>();
 
@@ -62,7 +63,7 @@ public class SpinNuker implements ClientModInitializer {
                 if (client.player != null) {
                     serverYaw = client.player.getYaw();
                     serverPitch = client.player.getPitch();
-                    say(client, enabled ? "Нюкер ВКЛ" : "Нюкер ВЫКЛ");
+                    say(client, enabled ? "Нюкер v3 ВКЛ (по кругу)" : "Нюкер ВЫКЛ");
                 }
             }
             while (mode.wasPressed()) {
@@ -90,7 +91,6 @@ public class SpinNuker implements ClientModInitializer {
         if (breaking && client.interactionManager != null) client.interactionManager.cancelBlockBreaking();
         breaking = false;
         target = null;
-        aimedTicks = 0;
     }
 
     private static void tick(MinecraftClient client) {
@@ -108,65 +108,69 @@ public class SpinNuker implements ClientModInitializer {
         }
         cooldown.values().removeIf(until -> until < tick);
 
-        // Держимся за текущий блок, пока он не сломан
+        // Вращение: всегда в одну сторону и без остановок
+        serverYaw = MathHelper.wrapDegrees(serverYaw + TURN_SPEED);
+        float pitch = 25f * MathHelper.sin(tick * 0.35f);
+
         if (target != null) {
+            // долгий блок: докапываем его, не прекращая крутиться
             Target updated = aim(client, target.pos());
-            if (updated == null) stop(client);
-            else target = updated;
+            if (updated == null) {
+                stop(client);
+            } else {
+                target = updated;
+                if (client.interactionManager.updateBlockBreakingProgress(target.pos(), target.side())) {
+                    player.swingHand(Hand.MAIN_HAND);
+                }
+                if (Math.abs(MathHelper.wrapDegrees(target.yaw() - serverYaw)) < TURN_SPEED) {
+                    pitch = target.pitch();
+                }
+                if (client.world.getBlockState(target.pos()).isAir()) {
+                    cooldown.put(target.pos(), tick + 20);
+                    stop(client);
+                }
+            }
+        } else {
+            pitch = breakInFront(client, pitch);
         }
-        if (target == null) target = findTarget(client);
-        if (target == null) {
-            // ломать нечего: всё равно крутимся и водим головой вверх-вниз
-            serverYaw = MathHelper.wrapDegrees(serverYaw + TURN_SPEED);
-            serverPitch = 30f * MathHelper.sin(tick * 0.4f);
-            return;
-        }
-
-        float yawDiff = MathHelper.wrapDegrees(target.yaw() - serverYaw);
-        float pitchDiff = target.pitch() - serverPitch;
-        serverYaw += MathHelper.clamp(yawDiff, -TURN_SPEED, TURN_SPEED);
-        serverPitch += MathHelper.clamp(pitchDiff, -TURN_SPEED, TURN_SPEED);
-
-        // Ждём тик после наводки, чтобы сервер успел получить новый поворот
-        if (Math.abs(yawDiff) > TURN_SPEED || Math.abs(pitchDiff) > TURN_SPEED) {
-            aimedTicks = 0;
-            return;
-        }
-        if (aimedTicks++ < 1) return;
-
-        breaking = true;
-        if (client.interactionManager.updateBlockBreakingProgress(target.pos(), target.side())) {
-            player.swingHand(Hand.MAIN_HAND);
-        }
-        if (client.world.getBlockState(target.pos()).isAir()) {
-            // сломан: не трогаем это место секунду (на защищённых зонах блок вернётся)
-            cooldown.put(target.pos(), tick + 20);
-            target = null;
-            breaking = false;
-            aimedTicks = 0;
-        }
+        serverPitch = pitch;
     }
 
-    private static Target findTarget(MinecraftClient client) {
+    /** Ломает то, что сейчас перед лицом. Возвращает наклон головы. */
+    private static float breakInFront(MinecraftClient client, float pitch) {
         ClientPlayerEntity player = client.player;
         int r = (int) Math.ceil(player.getBlockInteractionRange());
         BlockPos center = BlockPos.ofFloored(player.getEyePos());
-        Target best = null;
-        double bestCost = Double.MAX_VALUE;
+        int broken = 0;
+        Target slow = null;
 
         for (BlockPos p : BlockPos.iterate(center.add(-r, -r, -r), center.add(r, r, r))) {
             if (cooldown.containsKey(p)) continue;
             Target t = aim(client, p.toImmutable());
             if (t == null) continue;
-            // берём ближайший по углу, чтобы крутиться плавно по кругу
-            float dy = MathHelper.wrapDegrees(t.yaw() - serverYaw);
-            double cost = Math.abs(dy) + Math.abs(t.pitch() - serverPitch) * 0.7;
-            if (cost < bestCost) {
-                bestCost = cost;
-                best = t;
+            // только сектор, через который сейчас проходит взгляд
+            if (Math.abs(MathHelper.wrapDegrees(t.yaw() - serverYaw)) > TURN_SPEED * 0.75f) continue;
+
+            BlockState state = client.world.getBlockState(t.pos());
+            if (state.calcBlockBreakingDelta(player, client.world, t.pos()) >= 1f) {
+                client.interactionManager.attackBlock(t.pos(), t.side());
+                player.swingHand(Hand.MAIN_HAND);
+                cooldown.put(t.pos(), tick + 20);
+                pitch = t.pitch();
+                if (++broken >= MAX_PER_TICK) break;
+            } else if (slow == null) {
+                slow = t;
             }
         }
-        return best;
+
+        if (broken == 0 && slow != null) {
+            target = slow;
+            breaking = true;
+            client.interactionManager.updateBlockBreakingProgress(slow.pos(), slow.side());
+            player.swingHand(Hand.MAIN_HAND);
+            pitch = slow.pitch();
+        }
+        return pitch;
     }
 
     /** Возвращает точку наводки, только если блок подходит, виден и до него можно дотянуться. */
