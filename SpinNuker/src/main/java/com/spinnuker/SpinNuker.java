@@ -35,7 +35,7 @@ public class SpinNuker implements ClientModInitializer {
     public static float serverPitch;
 
     private static boolean enabled;
-    private static boolean snowOnly = true;
+    private static boolean snowOnly = false;
     private static Target target;
     private static boolean breaking;
     private static int aimedTicks;
@@ -44,7 +44,7 @@ public class SpinNuker implements ClientModInitializer {
 
     private record Target(BlockPos pos, Direction side, float yaw, float pitch) {}
 
-    public static boolean isRotating() { return enabled && target != null; }
+    public static boolean isRotating() { return enabled; }
     public static boolean isBreaking() { return enabled && breaking; }
 
     @Override
@@ -71,6 +71,14 @@ public class SpinNuker implements ClientModInitializer {
                 say(client, snowOnly ? "Копаю только снег" : "Копаю всё");
             }
             tick(client);
+        });
+
+        // поворот модели, чтобы было видно у себя по F5 (камера не двигается)
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (enabled && client.player != null && client.currentScreen == null) {
+                client.player.setHeadYaw(serverYaw);
+                client.player.setBodyYaw(serverYaw);
+            }
         });
     }
 
@@ -107,7 +115,12 @@ public class SpinNuker implements ClientModInitializer {
             else target = updated;
         }
         if (target == null) target = findTarget(client);
-        if (target == null) return;
+        if (target == null) {
+            // ломать нечего: всё равно крутимся и водим головой вверх-вниз
+            serverYaw = MathHelper.wrapDegrees(serverYaw + TURN_SPEED);
+            serverPitch = 30f * MathHelper.sin(tick * 0.4f);
+            return;
+        }
 
         float yawDiff = MathHelper.wrapDegrees(target.yaw() - serverYaw);
         float pitchDiff = target.pitch() - serverPitch;
