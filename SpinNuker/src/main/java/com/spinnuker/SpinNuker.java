@@ -28,13 +28,10 @@ import java.util.Map;
 public class SpinNuker implements ClientModInitializer {
     /** Скорость вращения, градусов за тик: 26 = оборот примерно за 0,7 с. */
     private static final float TURN_SPEED = 26f;
+    /** Радиус копания в блоках: куб вокруг игрока. */
+    private static final int RADIUS = 3;
     /** true: не копать блоки ниже ног, чтобы не провалиться. */
     private static final boolean KEEP_FLOOR = true;
-
-    /** Текущая скорость поворота: меняется плавно, чтобы голова не дёргалась. */
-    private static float turn = 16f;
-    /** Сколько блоков ещё ждёт перед лицом. */
-    private static int waiting;
 
     public static float serverYaw;
     public static float serverPitch;
@@ -66,7 +63,7 @@ public class SpinNuker implements ClientModInitializer {
                 if (client.player != null) {
                     serverYaw = client.player.getYaw();
                     serverPitch = client.player.getPitch();
-                    say(client, enabled ? "Нюкер v5 ВКЛ (плавно)" : "Нюкер ВЫКЛ");
+                    say(client, enabled ? "Нюкер v6 ВКЛ (радиус 3)" : "Нюкер ВЫКЛ");
                 }
             }
             while (mode.wasPressed()) {
@@ -83,11 +80,8 @@ public class SpinNuker implements ClientModInitializer {
             if (!enabled || player == null || client.currentScreen != null) return;
             player.lastYaw = player.getYaw();
             player.lastPitch = player.getPitch();
-            // много блоков впереди: крутимся медленнее и успеваем всё; пусто: быстро идём дальше
-            float wanted = breaking || waiting >= 3 ? 9f : waiting > 0 ? 16f : TURN_SPEED;
-            turn += MathHelper.clamp(wanted - turn, -5f, 5f);
-            player.setYaw(player.getYaw() + turn);
-            player.setPitch(player.getPitch() + MathHelper.clamp(serverPitch - player.getPitch(), -12f, 12f));
+            player.setYaw(player.getYaw() + TURN_SPEED);
+            player.setPitch(player.getPitch() + MathHelper.clamp(serverPitch - player.getPitch(), -8f, 8f));
         });
     }
 
@@ -118,8 +112,7 @@ public class SpinNuker implements ClientModInitializer {
 
         // копаем там, куда сейчас смотрит камера
         serverYaw = MathHelper.wrapDegrees(player.getYaw());
-        float pitch = 25f * MathHelper.sin(tick * 0.35f);
-        waiting = 0;
+        float pitch = 30f * MathHelper.sin(tick * 0.2f); // плавно вверх-вниз
 
         if (target != null) {
             // долгий блок: докапываем его, не прекращая крутиться
@@ -131,44 +124,39 @@ public class SpinNuker implements ClientModInitializer {
                 if (client.interactionManager.updateBlockBreakingProgress(target.pos(), target.side())) {
                     player.swingHand(Hand.MAIN_HAND);
                 }
-                if (Math.abs(MathHelper.wrapDegrees(target.yaw() - serverYaw)) < TURN_SPEED) {
-                    pitch = target.pitch();
-                }
                 if (client.world.getBlockState(target.pos()).isAir()) {
                     cooldown.put(target.pos(), tick + 20);
                     stop(client);
                 }
             }
         } else {
-            pitch = breakInFront(client, pitch);
+            breakInFront(client);
         }
         serverPitch = pitch;
     }
 
-    /** Ломает то, что сейчас перед лицом. Возвращает наклон головы. */
-    private static float breakInFront(MinecraftClient client, float pitch) {
+    /** Ломает то, что сейчас перед лицом, в радиусе RADIUS блоков. */
+    private static void breakInFront(MinecraftClient client) {
         ClientPlayerEntity player = client.player;
-        int r = (int) Math.ceil(player.getBlockInteractionRange());
-        BlockPos center = BlockPos.ofFloored(player.getEyePos());
+        BlockPos feet = player.getBlockPos();
         Target fast = null;
-        float fastDiff = Float.MAX_VALUE;
+        double fastCost = Double.MAX_VALUE;
         Target slow = null;
 
-        for (BlockPos p : BlockPos.iterate(center.add(-r, -r, -r), center.add(r, r, r))) {
+        for (BlockPos p : BlockPos.iterate(feet.add(-RADIUS, -RADIUS, -RADIUS), feet.add(RADIUS, RADIUS, RADIUS))) {
             if (cooldown.containsKey(p)) continue;
             Target t = aim(client, p.toImmutable());
             if (t == null) continue;
             // только сектор, через который сейчас проходит взгляд
-            if (Math.abs(MathHelper.wrapDegrees(t.yaw() - serverYaw)) > TURN_SPEED * 0.75f) continue;
+            float diff = MathHelper.wrapDegrees(t.yaw() - serverYaw);
+            if (Math.abs(diff) > TURN_SPEED * 0.75f) continue;
 
             BlockState state = client.world.getBlockState(t.pos());
             if (state.calcBlockBreakingDelta(player, client.world, t.pos()) >= 1f) {
-                // ближний по ходу вращения и по высоте, чтобы голова шла плавно
-                waiting++;
-                float diff = MathHelper.wrapDegrees(t.yaw() - serverYaw)
-                        + Math.abs(t.pitch() - player.getPitch()) * 0.2f;
-                if (diff < fastDiff) {
-                    fastDiff = diff;
+                // сначала ближние, изнутри наружу
+                double cost = Math.sqrt(t.pos().getSquaredDistance(feet)) * 20 + diff;
+                if (cost < fastCost) {
+                    fastCost = cost;
                     fast = t;
                 }
             } else if (slow == null) {
@@ -177,19 +165,15 @@ public class SpinNuker implements ClientModInitializer {
         }
 
         if (fast != null) {
-            waiting--; // этот ломаем прямо сейчас
             client.interactionManager.attackBlock(fast.pos(), fast.side());
             player.swingHand(Hand.MAIN_HAND);
             cooldown.put(fast.pos(), tick + 20);
-            pitch = fast.pitch();
         } else if (slow != null) {
             target = slow;
             breaking = true;
             client.interactionManager.updateBlockBreakingProgress(slow.pos(), slow.side());
             player.swingHand(Hand.MAIN_HAND);
-            pitch = slow.pitch();
         }
-        return pitch;
     }
 
     /** Возвращает точку наводки, только если блок подходит, виден и до него можно дотянуться. */
