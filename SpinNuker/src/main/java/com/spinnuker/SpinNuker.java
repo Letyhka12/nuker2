@@ -30,8 +30,11 @@ public class SpinNuker implements ClientModInitializer {
     private static final float TURN_SPEED = 26f;
     /** true: не копать блоки ниже ног, чтобы не провалиться. */
     private static final boolean KEEP_FLOOR = true;
-    /** Сколько мгновенных блоков (снег хорошей лопатой) ломать максимум за тик. */
-    private static final int MAX_PER_TICK = 1; // больше сервер обычно не принимает и возвращает блоки
+
+    /** Текущая скорость поворота: меняется плавно, чтобы голова не дёргалась. */
+    private static float turn = 16f;
+    /** Сколько блоков ещё ждёт перед лицом. */
+    private static int waiting;
 
     public static float serverYaw;
     public static float serverPitch;
@@ -63,7 +66,7 @@ public class SpinNuker implements ClientModInitializer {
                 if (client.player != null) {
                     serverYaw = client.player.getYaw();
                     serverPitch = client.player.getPitch();
-                    say(client, enabled ? "Нюкер v4 ВКЛ (камера крутится)" : "Нюкер ВЫКЛ");
+                    say(client, enabled ? "Нюкер v5 ВКЛ (плавно)" : "Нюкер ВЫКЛ");
                 }
             }
             while (mode.wasPressed()) {
@@ -80,8 +83,11 @@ public class SpinNuker implements ClientModInitializer {
             if (!enabled || player == null || client.currentScreen != null) return;
             player.lastYaw = player.getYaw();
             player.lastPitch = player.getPitch();
-            player.setYaw(player.getYaw() + TURN_SPEED);
-            player.setPitch(player.getPitch() + MathHelper.clamp(serverPitch - player.getPitch(), -TURN_SPEED, TURN_SPEED));
+            // много блоков впереди: крутимся медленнее и успеваем всё; пусто: быстро идём дальше
+            float wanted = breaking || waiting >= 3 ? 9f : waiting > 0 ? 16f : TURN_SPEED;
+            turn += MathHelper.clamp(wanted - turn, -5f, 5f);
+            player.setYaw(player.getYaw() + turn);
+            player.setPitch(player.getPitch() + MathHelper.clamp(serverPitch - player.getPitch(), -12f, 12f));
         });
     }
 
@@ -113,6 +119,7 @@ public class SpinNuker implements ClientModInitializer {
         // копаем там, куда сейчас смотрит камера
         serverYaw = MathHelper.wrapDegrees(player.getYaw());
         float pitch = 25f * MathHelper.sin(tick * 0.35f);
+        waiting = 0;
 
         if (target != null) {
             // долгий блок: докапываем его, не прекращая крутиться
@@ -156,7 +163,10 @@ public class SpinNuker implements ClientModInitializer {
 
             BlockState state = client.world.getBlockState(t.pos());
             if (state.calcBlockBreakingDelta(player, client.world, t.pos()) >= 1f) {
-                float diff = MathHelper.wrapDegrees(t.yaw() - serverYaw);
+                // ближний по ходу вращения и по высоте, чтобы голова шла плавно
+                waiting++;
+                float diff = MathHelper.wrapDegrees(t.yaw() - serverYaw)
+                        + Math.abs(t.pitch() - player.getPitch()) * 0.2f;
                 if (diff < fastDiff) {
                     fastDiff = diff;
                     fast = t;
@@ -166,7 +176,8 @@ public class SpinNuker implements ClientModInitializer {
             }
         }
 
-        if (fast != null && MAX_PER_TICK > 0) {
+        if (fast != null) {
+            waiting--; // этот ломаем прямо сейчас
             client.interactionManager.attackBlock(fast.pos(), fast.side());
             player.swingHand(Hand.MAIN_HAND);
             cooldown.put(fast.pos(), tick + 20);
